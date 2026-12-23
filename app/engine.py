@@ -72,8 +72,22 @@ DASH_TRANS = str.maketrans({
 })
 
 OPTION_PREFIX_RE = re.compile(
-    r"^\s*(?:[\(\[]?\s*(?:\d{1,2}|[a-zA-Zа-яА-Я])\s*[\)\.\:\]]|[\-\*\•\◦\▪\☐\☑\○\●])\s+"
+    r"^\s*(?:"
+    r"[\(\[]?\s*(?:\d{1,2}|[a-zA-Zа-яА-ЯёЁ]{1,2})\s*\)"
+    r"|[\(\[]?\s*(?:\d{1,2}|[a-zA-Zа-яА-ЯёЁ])\s*[\.\:\]]"
+    r"|\(\s*\)"
+    r"|[\-\*\•\◦\▪\☐\☑\○\●\©\®\◎\◉\◯]"
+    r")\s+"
 )
+
+LATIN_TO_CYR_TRANS = str.maketrans({
+    "a": "а", "c": "с", "e": "е", "o": "о", "p": "р", "x": "х", "y": "у",
+    "A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К",
+    "M": "М", "O": "О", "P": "Р", "T": "Т", "X": "Х",
+})
+MIXED_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
+HAS_CYR_RE = re.compile(r"[А-Яа-яЁё]")
+HAS_LAT_RE = re.compile(r"[A-Za-z]")
 
 UI_NAV_HEADER_RE = re.compile(
     r"^[\s<>«»‹›←→\[\]\(\)|/\\vV^▾▼▴▲•·\-–—]*вопрос\s*(?:[№#Nn]\.?\s*)?\d{1,4}"
@@ -184,6 +198,20 @@ def extract_negations(text: str) -> List[str]:
     norm = normalize_text(text)
     tokens = re.findall(r"[a-zа-я0-9]+", norm)
     return sorted(t for t in tokens if t in NEGATION_WORDS)
+
+
+def _fix_latin_homoglyphs(text: str) -> str:
+    """Replace Latin lookalikes with Cyrillic ONLY inside mixed-script words."""
+    if not text:
+        return ""
+
+    def _repl(match: re.Match) -> str:
+        word = match.group(0)
+        if HAS_CYR_RE.search(word) and HAS_LAT_RE.search(word):
+            return word.translate(LATIN_TO_CYR_TRANS)
+        return word
+
+    return MIXED_WORD_RE.sub(_repl, text)
 
 
 def _fix_ocr_initials(text: str) -> str:
@@ -556,19 +584,25 @@ class QAEngine:
         return self.solve(question, options)
 
     def solve(self, question: str, visible_options: List[str]) -> EngineResult:
-        question = _fix_ocr_initials(question)
-        l1 = self._check_qa_base(question, visible_options)
+        question = _fix_ocr_initials(_fix_latin_homoglyphs(question))
+        cleaned_options: List[str] = []
+        for opt in visible_options:
+            fixed = _fix_latin_homoglyphs(opt).strip()
+            stripped = OPTION_PREFIX_RE.sub("", fixed).strip()
+            cleaned_options.append(stripped or fixed)
+
+        l1 = self._check_qa_base(question, cleaned_options)
         if l1 is not None:
             return l1
 
         if self.llm_client is None:
             return EngineResult("doubt", "?", reason_code="", debug_info="not in base, LLM offline")
 
-        l2 = self._check_books_rag(question, visible_options)
+        l2 = self._check_books_rag(question, cleaned_options)
         if l2 is not None:
             return l2
 
-        return self._check_llm_two_pass(question, visible_options)
+        return self._check_llm_two_pass(question, cleaned_options)
 
     def _check_qa_base(self, question: str, visible_options: List[str]) -> Optional[EngineResult]:
         if not self.qa_items:

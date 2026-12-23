@@ -25,7 +25,7 @@ import tkinter as tk
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from PIL import ImageGrab, ImageOps
+from PIL import ImageGrab, ImageOps, ImageStat
 import pytesseract
 
 from engine import BookIndex, EngineResult, LocalLLMClient, QAEngine
@@ -129,6 +129,53 @@ def compute_overlay_position(
     x = max(0, min(x, max(0, sw - w)))
     y = max(0, min(y, max(0, sh - h)))
     return x, y
+
+
+def resolve_capture_bbox(
+    cap: Dict[str, Any], cur_sw: int, cur_sh: int
+) -> Optional[Tuple[int, int, int, int]]:
+    region = cap.get("region")
+    if not (isinstance(region, list) and len(region) == 4):
+        return None
+    x1, y1, x2, y2 = [float(v) for v in region]
+    reg_screen = cap.get("region_screen")
+    if (
+        isinstance(reg_screen, list)
+        and len(reg_screen) == 2
+        and reg_screen[0]
+        and reg_screen[1]
+        and float(reg_screen[0]) > 0
+        and float(reg_screen[1]) > 0
+    ):
+        orig_sw, orig_sh = float(reg_screen[0]), float(reg_screen[1])
+        if int(orig_sw) != int(cur_sw) or int(orig_sh) != int(cur_sh):
+            sx = cur_sw / orig_sw
+            sy = cur_sh / orig_sh
+            x1, x2 = x1 * sx, x2 * sx
+            y1, y2 = y1 * sy, y2 * sy
+            logger.info(
+                "Scaled capture region from %dx%d to %dx%d: [%d, %d, %d, %d]",
+                int(orig_sw), int(orig_sh), cur_sw, cur_sh,
+                int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2)),
+            )
+
+    ix1 = max(0, min(cur_sw - 1, int(round(x1))))
+    iy1 = max(0, min(cur_sh - 1, int(round(y1))))
+    ix2 = max(ix1 + 1, min(cur_sw, int(round(x2))))
+    iy2 = max(iy1 + 1, min(cur_sh, int(round(y2))))
+    return (ix1, iy1, ix2, iy2)
+
+
+def prepare_ocr_image(img, scale: float = 2.0):
+    if scale > 1.0:
+        img = img.resize((int(img.width * scale), int(img.height * scale)))
+    gray = ImageOps.grayscale(img)
+    mean_lum = ImageStat.Stat(gray).mean[0]
+    if mean_lum < 118.0:
+        logger.info("Dark capture detected (mean=%.1f); inverted for OCR.", mean_lum)
+        gray = ImageOps.invert(gray)
+    gray = ImageOps.autocontrast(gray)
+    return gray
 
 
 def apply_overlay_styles(tk_root: tk.Tk) -> None:
@@ -426,16 +473,14 @@ class PortableQAApp:
         except Exception:
             return ""
 
-    def _ocr_capture(self) -> str:
+    def _ocr_capture(self, cur_sw: int, cur_sh: int, hid_overlay: bool = False) -> str:
+        if hid_overlay:
+            time.sleep(0.05)
         cap = self.config.get("capture", {})
-        region = cap.get("region")
-        bbox = tuple(region) if isinstance(region, list) and len(region) == 4 else None
+        bbox = resolve_capture_bbox(cap, cur_sw, cur_sh)
         img = ImageGrab.grab(bbox=bbox)
         scale = float(cap.get("ocr_scale", 2.0))
-        if scale > 1.0:
-            img = img.resize((int(img.width * scale), int(img.height * scale)))
-        gray = ImageOps.grayscale(img)
-        gray = ImageOps.autocontrast(gray)
+        gray = prepare_ocr_image(img, scale=scale)
         lang = cap.get("ocr_lang", "rus+eng")
         return pytesseract.image_to_string(gray, lang=lang, config="--psm 6")
 
@@ -466,18 +511,31 @@ class PortableQAApp:
                     clip_text = raw_clip
                     self.last_clipboard_seen = raw_clip
 
-        if self.config.get("overlay", {}).get("show_tiny_dot_while_busy", False):
+        hid_overlay = False
+        if not clip_text and self.root.state() == "normal":
+            self._hide_overlay()
+            self.root.update()
+            hid_overlay = True
+        elif clip_text and self.config.get("overlay", {}).get("show_tiny_dot_while_busy", False):
             self._show_overlay("·", muted=True, ms=0)
 
-        threading.Thread(target=self._analyze_worker, args=(clip_text,), daemon=True).start()
+        cur_sw = self.root.winfo_screenwidth()
+        cur_sh = self.root.winfo_screenheight()
+        threading.Thread(
+            target=self._analyze_worker,
+            args=(clip_text, cur_sw, cur_sh, hid_overlay),
+            daemon=True,
+        ).start()
 
-    def _analyze_worker(self, clip_text: str) -> None:
+    def _analyze_worker(
+        self, clip_text: str, cur_sw: int, cur_sh: int, hid_overlay: bool = False
+    ) -> None:
         try:
             if clip_text:
                 raw_text = clip_text
                 logger.info("Analyzing clipboard text (%d chars).", len(raw_text))
             else:
-                raw_text = self._ocr_capture()
+                raw_text = self._ocr_capture(cur_sw, cur_sh, hid_overlay=hid_overlay)
                 logger.info("Analyzing OCR text (%d chars).", len(raw_text))
 
             res: EngineResult = self.engine.analyze_raw_text(raw_text)
@@ -515,9 +573,12 @@ class PortableQAApp:
                 x1, y1 = min(pts[0][0], pts[1][0]), min(pts[0][1], pts[1][1])
                 x2, y2 = max(pts[0][0], pts[1][0]), max(pts[0][1], pts[1][1])
                 if (x2 - x1) >= 40 and (y2 - y1) >= 40:
+                    sw = self.root.winfo_screenwidth()
+                    sh = self.root.winfo_screenheight()
                     self.config["capture"]["region"] = [x1, y1, x2, y2]
+                    self.config["capture"]["region_screen"] = [sw, sh]
                     self._save_config()
-                    logger.info("Saved capture region: %s", [x1, y1, x2, y2])
+                    logger.info("Saved capture region: %s (screen %dx%d)", [x1, y1, x2, y2], sw, sh)
                 cal.destroy()
 
         cal.bind("<Button-1>", on_click)
