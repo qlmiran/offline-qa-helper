@@ -1,0 +1,21 @@
+# Portable runtime, OCR, LLM binaries and models
+llm/
+py/
+ocr/
+tmp/
+
+# Python caches & virtual environments
+__pycache__/
+*.pyc
+.venv/
+
+# Logs, raw sources, media, archives, binaries
+*.log
+my.txt
+README_RU.txt
+*.png
+*.jpg
+*.zip
+*.gguf
+*.exe
+*.dll

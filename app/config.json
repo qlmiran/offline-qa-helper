@@ -1,0 +1,58 @@
+{
+  "hotkeys": {
+    "analyze": "F8",
+    "calibrate": "F7",
+    "toggle_last": "F9",
+    "quit": "Ctrl+Shift+Q"
+  },
+  "capture": {
+    "use_clipboard_first": true,
+    "clipboard_min_lines": 2,
+    "region": [
+      119,
+      441,
+      941,
+      780
+    ],
+    "ocr_scale": 2.0,
+    "ocr_lang": "rus+eng"
+  },
+  "llm": {
+    "enabled": true,
+    "ram_threshold_1_7b_gb": 2.0,
+    "ram_threshold_4b_gb": 3.5,
+    "model_1_7b": "Qwen3-1.7B-Q4_K_M.gguf",
+    "model_4b": "Qwen3-4B-Q4_K_M.gguf",
+    "host": "127.0.0.1",
+    "port": 8080,
+    "context_size": 2048,
+    "parallel_slots": 1,
+    "reasoning": "off",
+    "timeout_sec": 90,
+    "startup_timeout_sec": 120
+  },
+  "matching": {
+    "qa_min_question_score": 78,
+    "qa_min_option_score": 82,
+    "qa_margin_gap": 6,
+    "short_answer_max_len": 8,
+    "min_ocr_chars": 15,
+    "rag_top_k": 4
+  },
+  "overlay": {
+    "position": "bottom_left",
+    "offset_x": 8,
+    "offset_y": 48,
+    "custom_x": null,
+    "custom_y": null,
+    "font_family": "Segoe UI",
+    "font_size": 8,
+    "bg_color": "#1a1a1a",
+    "fg_color": "#cbd5e1",
+    "muted_fg": "#94a3b8",
+    "alpha": 0.6,
+    "display_ms": 30000,
+    "display_mode": "short",
+    "show_tiny_dot_while_busy": false
+  }
+}
