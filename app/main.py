@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -191,6 +192,35 @@ def apply_overlay_styles(tk_root: tk.Tk) -> None:
         logger.warning("Failed to apply Win32 overlay styles: %s", e)
 
 
+def _is_port_free(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_available_port(host: str, preferred_port: int) -> int:
+    if _is_port_free(host, preferred_port):
+        return preferred_port
+    for candidate in range(preferred_port + 1, preferred_port + 50):
+        if _is_port_free(host, candidate):
+            logger.warning(
+                "Port %d on %s is busy; switching to free port %d.",
+                preferred_port, host, candidate,
+            )
+            return candidate
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        port = int(s.getsockname()[1])
+        logger.warning(
+            "Ports %d..%d busy on %s; using OS-assigned port %d.",
+            preferred_port, preferred_port + 49, host, port,
+        )
+        return port
+
+
 class LlamaServerManager:
     def __init__(self, llm_cfg: Dict[str, Any]):
         self.cfg = llm_cfg
@@ -239,13 +269,22 @@ class LlamaServerManager:
         if model_path is None:
             return None
 
+        host = str(self.cfg.get("host", "127.0.0.1"))
+        preferred_port = int(self.cfg.get("port", 8080))
+        port = pick_available_port(host, preferred_port)
+        self.client = LocalLLMClient(
+            host=host,
+            port=port,
+            timeout_sec=int(self.cfg.get("timeout_sec", 90)),
+        )
+
         base_args = [
             str(server_exe),
             "-m", str(model_path),
             "--device", "none",
             "-ngl", "0",
-            "--host", str(self.cfg.get("host", "127.0.0.1")),
-            "--port", str(int(self.cfg.get("port", 8080))),
+            "--host", host,
+            "--port", str(port),
             "-c", str(int(self.cfg.get("context_size", 2048))),
             "-np", str(int(self.cfg.get("parallel_slots", 1))),
         ]
@@ -258,6 +297,12 @@ class LlamaServerManager:
 
         creationflags = 0x08000000  # CREATE_NO_WINDOW
         timeout = int(self.cfg.get("startup_timeout_sec", 120))
+        sub_env = os.environ.copy()
+        for proxy_key in (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+            "http_proxy", "https_proxy", "all_proxy",
+        ):
+            sub_env.pop(proxy_key, None)
 
         for cmd in attempts:
             if self._stop_event.is_set():
@@ -268,6 +313,7 @@ class LlamaServerManager:
                     proc = subprocess.Popen(
                         cmd,
                         cwd=str(LLM_DIR),
+                        env=sub_env,
                         stdout=log_f,
                         stderr=subprocess.STDOUT,
                         creationflags=creationflags,
@@ -282,6 +328,7 @@ class LlamaServerManager:
                 return None
 
             deadline = time.time() + timeout
+            last_logged_err = ""
             while time.time() < deadline:
                 if self._stop_event.is_set():
                     self._terminate_proc()
@@ -293,9 +340,18 @@ class LlamaServerManager:
                     if self._stop_event.is_set():
                         self._terminate_proc()
                         return None
-                    logger.info("llama-server is ready (%s).", model_path.name)
+                    logger.info("llama-server is ready (%s on %s:%d).", model_path.name, host, port)
                     return self.client
+                err = self.client.last_health_error
+                if err and err != last_logged_err:
+                    logger.info("llama-server healthcheck (%s:%d): %s", host, port, err)
+                    last_logged_err = err
                 time.sleep(0.5)
+            else:
+                logger.warning(
+                    "llama-server startup timed out after %ds (last healthcheck error: %s)",
+                    timeout, self.client.last_health_error or "none",
+                )
 
             self._terminate_proc()
 

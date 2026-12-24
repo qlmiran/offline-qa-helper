@@ -40,6 +40,8 @@ except ImportError:
 
 logger = logging.getLogger("qa_engine")
 
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 NEGATION_WORDS = {
     "не", "нет", "ни", "кроме", "неверно", "неверный", "неверные", "неверным",
@@ -143,6 +145,8 @@ def normalize_text(text: str, strip_prefix: bool = False) -> str:
     s = text.translate(DASH_TRANS).strip()
     if strip_prefix:
         s = OPTION_PREFIX_RE.sub("", s)
+    s = s.replace("`", " ")
+    s = re.sub(r"([=><!])\s+=", r"\1=", s)
     s = re.sub(r"\s+", " ", s)
     return s.lower().strip()
 
@@ -151,7 +155,8 @@ def normalize_strict(text: str) -> str:
     """Strict normalization for short answers / numbers / code."""
     s = normalize_text(text, strip_prefix=True)
     s = re.sub(r"\s*([+\-*/=^])\s*", r"\1", s)
-    s = s.rstrip(".,;:")
+    if re.search(r"[a-zа-я0-9]", s):
+        s = s.rstrip(".,;:")
     return s
 
 
@@ -352,8 +357,12 @@ def match_answer_to_options(
     """
     ans_strict = normalize_strict(answer_text)
     ans_norm = normalize_text(answer_text, strip_prefix=True)
+    if not ans_strict:
+        return None, 0.0
+    has_alnum = bool(re.search(r"[a-zа-я0-9]", ans_strict))
     is_short_or_numeric = (
-        len(ans_strict) <= short_max_len
+        not has_alnum
+        or len(ans_strict) <= short_max_len
         or bool(re.fullmatch(r"[+\-]?\d+(?:[.,/]\d+)?", ans_strict))
     )
 
@@ -365,12 +374,12 @@ def match_answer_to_options(
         opt_strict = normalize_strict(opt)
         opt_norm = normalize_text(opt, strip_prefix=True)
 
-        if opt_strict == ans_strict:
+        if opt_strict == ans_strict or opt_norm == ans_norm:
             score = 100.0
         elif is_short_or_numeric:
             score = 0.0
         else:
-            score = max(fuzzy_ratio(ans_norm, opt_norm), fuzzy_token_sort(ans_norm, opt_norm))
+            score = min(96.0, max(fuzzy_ratio(ans_norm, opt_norm), fuzzy_token_sort(ans_norm, opt_norm)))
 
         if score > best_score:
             second_score = best_score
@@ -496,13 +505,19 @@ class LocalLLMClient:
     def __init__(self, host: str = "127.0.0.1", port: int = 8080, timeout_sec: int = 90):
         self.base_url = f"http://{host}:{port}"
         self.timeout_sec = timeout_sec
+        self.last_health_error: str = ""
 
     def is_healthy(self) -> bool:
         try:
             req = urllib.request.Request(f"{self.base_url}/health", method="GET")
-            with urllib.request.urlopen(req, timeout=2) as resp:
+            with LOCAL_OPENER.open(req, timeout=2) as resp:
+                self.last_health_error = ""
                 return resp.status == 200
-        except Exception:
+        except urllib.error.HTTPError as e:
+            self.last_health_error = f"HTTP {e.code}: {e.reason}"
+            return False
+        except Exception as e:
+            self.last_health_error = f"{type(e).__name__}: {e}"
             return False
 
     def chat_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.0) -> Optional[Dict[str, Any]]:
@@ -523,7 +538,7 @@ class LocalLLMClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with LOCAL_OPENER.open(req, timeout=self.timeout_sec) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             content = body["choices"][0]["message"]["content"]
             return extract_json_object(content)
@@ -623,9 +638,15 @@ class QAEngine:
                 scored_items.append((q_score, item))
 
         scored_items.sort(key=lambda x: x[0], reverse=True)
-        top_candidates = scored_items[:5]
-        if not top_candidates:
+        if not scored_items:
             return None
+        best_q_score = scored_items[0][0]
+        top_candidates = [
+            pair for pair in scored_items
+            if pair[0] >= min_q and pair[0] >= best_q_score - 12.0
+        ]
+        if not top_candidates:
+            top_candidates = scored_items[:5]
 
         had_sign_conflict = False
         had_missing_option = False

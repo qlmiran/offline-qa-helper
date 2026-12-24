@@ -9,12 +9,15 @@
     "use_clipboard_first": true,
     "clipboard_min_lines": 2,
     "region": [
-      119,
-      441,
-      941,
-      780
+      123,
+      448,
+      623,
+      767
     ],
-    "region_screen": null,
+    "region_screen": [
+      1600,
+      900
+    ],
     "ocr_scale": 2.0,
     "ocr_lang": "rus+eng"
   },

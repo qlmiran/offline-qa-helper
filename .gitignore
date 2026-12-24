@@ -12,7 +12,11 @@ __pycache__/
 # Logs, raw sources, media, archives, binaries
 *.log
 my.txt
+OOP_CPP_2025_QA.txt
 README_RU.txt
+backups/
+*.doc
+*.docx
 *.png
 *.jpg
 *.zip
