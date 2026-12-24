@@ -396,10 +396,8 @@ def _is_long_code_ocr_noise_allowed(
 ) -> bool:
     if reason.startswith("negation mismatch"):
         return False
-    if len(base_q) < 150 or matched_count < 3:
+    if len(base_q) < 150 or matched_count < 2:
         return False
-    if reason.startswith("operator mismatch"):
-        return q_score >= 78.0
     q_adj = _fix_ocr_cpp_code_digits(
         _fix_leading_ocr_initial_for_base(_fix_ocr_initials(q_screen), base_q),
         base_q,
@@ -407,6 +405,22 @@ def _is_long_code_ocr_noise_allowed(
     nums_s, _ = extract_numbers_and_signs(q_adj)
     nums_b, _ = extract_numbers_and_signs(base_q)
     c_s, c_b = Counter(nums_s), Counter(nums_b)
+
+    if (
+        reason.startswith("number mismatch")
+        and len(base_q) >= 250
+        and len(nums_b) >= 12
+        and q_score >= 78.0
+        and all(c_s[k] >= v for k, v in c_b.items())
+    ):
+        extra_nums = c_s - c_b
+        if extra_nums and all(bool(re.fullmatch(r"[150]+", num)) for num in extra_nums):
+            return True
+
+    if matched_count < 3:
+        return False
+    if reason.startswith("operator mismatch"):
+        return q_score >= 78.0
     if matched_count >= 4 and q_score >= 78.0:
         overlap_nums = sum((c_b & c_s).values())
         if overlap_nums >= max(1, len(nums_b) - 2):
@@ -566,6 +580,11 @@ def parse_question_and_options(raw_text: str) -> Tuple[str, List[str]]:
     return question, options
 
 
+def _normalize_brace_int_array(text: str) -> str:
+    s = normalize_text(text, strip_prefix=True)
+    return re.sub(r"\s+", " ", re.sub(r"[{},.]", " ", s)).strip()
+
+
 def match_answer_to_options(
     answer_text: str,
     visible_options: List[str],
@@ -574,20 +593,37 @@ def match_answer_to_options(
 ) -> Tuple[Optional[int], float]:
     """
     Finds which visible option (1-based index) matches answer_text.
-    Uses strict equality for short answers / numbers / symbols.
+    Uses strict equality for short answers / numbers / symbols,
+    and order-preserving matching for numeric / array options.
     """
     ans_strict = normalize_strict(answer_text)
     ans_norm = normalize_text(answer_text, strip_prefix=True)
     if not ans_strict:
         return None, 0.0
     has_alnum = bool(re.search(r"[a-zа-я0-9]", ans_strict))
+    has_letters = bool(re.search(r"[a-zа-я]", ans_strict))
+    is_brace_int_array = (
+        ans_norm.startswith("{")
+        and not has_letters
+        and bool(re.search(r"\d", ans_norm))
+        and not re.search(r"\d\.\d", ans_norm)
+    )
+    ans_arr = _normalize_brace_int_array(answer_text) if is_brace_int_array else ""
+
     is_short_or_numeric = (
-        not has_alnum
-        or len(ans_strict) <= short_max_len
-        or bool(re.fullmatch(r"[+\-]?\d+(?:[.,/]\d+)?", ans_strict))
+        not is_brace_int_array
+        and (
+            not has_alnum
+            or len(ans_strict) <= short_max_len
+            or bool(re.fullmatch(r"[+\-]?\d+(?:[.,/]\d+)?", ans_strict))
+        )
     )
 
-    is_numeric_seq = bool(re.fullmatch(r"[\d.\-\s]+", ans_strict)) and bool(re.search(r"\d", ans_strict))
+    is_numeric_seq = (
+        not is_brace_int_array
+        and bool(re.fullmatch(r"[\d.\-\s]+", ans_strict))
+        and bool(re.search(r"\d", ans_strict))
+    )
     ans_compact = re.sub(r"\s+", "", ans_strict) if is_numeric_seq else ""
 
     best_idx = None
@@ -600,6 +636,12 @@ def match_answer_to_options(
 
         if opt_strict == ans_strict or opt_norm == ans_norm:
             score = 100.0
+        elif is_brace_int_array:
+            opt_arr = _normalize_brace_int_array(opt)
+            if opt_arr == ans_arr:
+                score = 100.0
+            else:
+                score = min(96.0, fuzzy_ratio(ans_arr, opt_arr))
         elif (
             is_numeric_seq
             and re.fullmatch(r"[\d.\-\s]+", opt_strict)
@@ -608,6 +650,8 @@ def match_answer_to_options(
             score = 99.0
         elif is_short_or_numeric:
             score = 0.0
+        elif not has_letters:
+            score = min(96.0, fuzzy_ratio(ans_norm, opt_norm))
         else:
             score = min(96.0, max(fuzzy_ratio(ans_norm, opt_norm), fuzzy_token_sort(ans_norm, opt_norm)))
 
@@ -618,7 +662,12 @@ def match_answer_to_options(
         elif score > second_score:
             second_score = score
 
-    threshold = 99.0 if is_short_or_numeric else min_option_score
+    if is_brace_int_array:
+        threshold = 75.0
+    elif is_short_or_numeric:
+        threshold = 99.0
+    else:
+        threshold = min_option_score
     if best_idx is not None and best_score >= threshold:
         if second_score >= threshold and (best_score - second_score) < 3.0:
             return None, best_score
