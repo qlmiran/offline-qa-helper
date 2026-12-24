@@ -345,7 +345,7 @@ def _fix_ocr_cpp_code_digits(q_screen: str, q_base: str) -> str:
     if re.search(r"(?<![A-Za-z0-9_])S\s*:", q_base):
         s = re.sub(r"(?<![A-Za-z0-9_])5\s*:", "S:", s)
     if re.search(r"(?<![A-Za-z0-9_])S(?![A-Za-z0-9_])", q_base):
-        s = re.sub(r"(?<=\s)5\s*;", "S;", s)
+        s = re.sub(r"\b(int|double|float|char|short|long|unsigned|bool)\s+5\s*;", r"\1 S;", s)
         s = re.sub(r"(?<![A-Za-z0-9_])5\s*=(?!=)", "S =", s)
 
     def _dot_to_comma(m: re.Match) -> str:
@@ -360,7 +360,8 @@ def _fix_ocr_cpp_code_digits(q_screen: str, q_base: str) -> str:
 
 def extract_numbers_and_signs(text: str) -> Tuple[List[str], List[str]]:
     norm = normalize_text(_fix_ocr_initials(text))
-    nums = [m.group(1).replace(",", ".") for m in NUMBER_TOKEN_RE.finditer(norm)]
+    norm_nums = re.sub(r"-\s+(\d)", r"-\1", norm)
+    nums = [m.group(1).replace(",", ".") for m in NUMBER_TOKEN_RE.finditer(norm_nums)]
     ops = [m.group(0) for m in MATH_OP_RE.finditer(norm)]
     return nums, ops
 
@@ -399,8 +400,6 @@ def _is_long_code_ocr_noise_allowed(
         return False
     if reason.startswith("operator mismatch"):
         return q_score >= 78.0
-    if q_score < 85.0:
-        return False
     q_adj = _fix_ocr_cpp_code_digits(
         _fix_leading_ocr_initial_for_base(_fix_ocr_initials(q_screen), base_q),
         base_q,
@@ -408,6 +407,12 @@ def _is_long_code_ocr_noise_allowed(
     nums_s, _ = extract_numbers_and_signs(q_adj)
     nums_b, _ = extract_numbers_and_signs(base_q)
     c_s, c_b = Counter(nums_s), Counter(nums_b)
+    if matched_count >= 4 and q_score >= 78.0:
+        overlap_nums = sum((c_b & c_s).values())
+        if overlap_nums >= max(1, len(nums_b) - 2):
+            return True
+    if q_score < 85.0:
+        return False
     if all(c_s[k] >= v for k, v in c_b.items()):
         return True
     if len(base_q) >= 180 and len(nums_b) >= 5:
