@@ -45,7 +45,7 @@ LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 NEGATION_WORDS = {
-    "не", "нет", "ни", "кроме", "неверно", "неверный", "неверные", "неверным",
+    "не", "нет", "кроме", "неверно", "неверный", "неверные", "неверным",
     "неправильно", "неправильный", "неправильные", "ошибочно", "ошибочный",
     "исключением", "исключая", "без", "отсутствует", "нельзя", "запрещено",
     "никогда", "невозможно", "not", "no", "never", "except", "false", "incorrect",
@@ -395,7 +395,11 @@ def _is_long_code_ocr_noise_allowed(
 ) -> bool:
     if reason.startswith("negation mismatch"):
         return False
-    if len(base_q) < 150 or q_score < 85.0 or matched_count < 3:
+    if len(base_q) < 150 or matched_count < 3:
+        return False
+    if reason.startswith("operator mismatch"):
+        return q_score >= 78.0
+    if q_score < 85.0:
         return False
     q_adj = _fix_ocr_cpp_code_digits(
         _fix_leading_ocr_initial_for_base(_fix_ocr_initials(q_screen), base_q),
@@ -1107,7 +1111,7 @@ class QAEngine:
             if conflict:
                 if _is_long_code_ocr_noise_allowed(question, base_q, q_score, matched_count, reason):
                     logger.info(
-                        "Allowing long-code OCR digit variance (score=%.1f, opts=%d/%d, %s)",
+                        "Allowing long-code OCR noise (score=%.1f, opts=%d/%d, %s)",
                         q_score, matched_count, len(base_opts), reason,
                     )
                 else:
