@@ -632,36 +632,50 @@ class PortableQAApp:
     def _start_calibration(self) -> None:
         cal = tk.Toplevel(self.root)
         cal.attributes("-fullscreen", True)
-        cal.attributes("-alpha", 0.06)
+        cal.attributes("-alpha", 0.01)
         cal.attributes("-topmost", True)
-        cal.configure(bg="#0f172a", cursor="crosshair")
+        cal.configure(bg="white", cursor="crosshair")
+        cal.focus_force()
+
         pts = []
+        drag_start = [None]
 
-        info = tk.Label(
-            cal,
-            text="Кликни 1: верхний левый угол области вопроса. Кликни 2: нижний правый угол (Esc — отмена).",
-            font=("Segoe UI", 12, "bold"),
-            bg="#0f172a",
-            fg="#f8fafc",
-        )
-        info.pack(pady=30)
-
-        def on_click(event):
-            pts.append((event.x_root, event.y_root))
-            if len(pts) == 2:
-                x1, y1 = min(pts[0][0], pts[1][0]), min(pts[0][1], pts[1][1])
-                x2, y2 = max(pts[0][0], pts[1][0]), max(pts[0][1], pts[1][1])
-                if (x2 - x1) >= 40 and (y2 - y1) >= 40:
-                    sw = self.root.winfo_screenwidth()
-                    sh = self.root.winfo_screenheight()
-                    self.config["capture"]["region"] = [x1, y1, x2, y2]
-                    self.config["capture"]["region_screen"] = [sw, sh]
-                    self._save_config()
-                    logger.info("Saved capture region: %s (screen %dx%d)", [x1, y1, x2, y2], sw, sh)
+        def close_cal(_event=None):
+            try:
                 cal.destroy()
+            except Exception:
+                pass
 
-        cal.bind("<Button-1>", on_click)
-        cal.bind("<Escape>", lambda e: cal.destroy())
+        def finish_region(p1, p2):
+            x1, y1 = min(p1[0], p2[0]), min(p1[1], p2[1])
+            x2, y2 = max(p1[0], p2[0]), max(p1[1], p2[1])
+            if (x2 - x1) >= 40 and (y2 - y1) >= 40:
+                sw = self.root.winfo_screenwidth()
+                sh = self.root.winfo_screenheight()
+                self.config["capture"]["region"] = [x1, y1, x2, y2]
+                self.config["capture"]["region_screen"] = [sw, sh]
+                self._save_config()
+                logger.info("Saved capture region: %s (screen %dx%d)", [x1, y1, x2, y2], sw, sh)
+            close_cal()
+
+        def on_press(event):
+            drag_start[0] = (event.x_root, event.y_root)
+
+        def on_release(event):
+            start = drag_start[0]
+            drag_start[0] = None
+            end = (event.x_root, event.y_root)
+            if start is not None and abs(end[0] - start[0]) >= 40 and abs(end[1] - start[1]) >= 40:
+                finish_region(start, end)
+                return
+            pts.append(start if start is not None else end)
+            if len(pts) == 2:
+                finish_region(pts[0], pts[1])
+
+        cal.bind("<ButtonPress-1>", on_press)
+        cal.bind("<ButtonRelease-1>", on_release)
+        cal.bind("<Button-3>", close_cal)
+        cal.bind("<Escape>", close_cal)
 
     def _hotkey_loop(self) -> None:
         self._hotkey_tid = ctypes.windll.kernel32.GetCurrentThreadId()
