@@ -26,7 +26,7 @@ import tkinter as tk
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from PIL import Image, ImageFilter, ImageGrab, ImageOps, ImageStat
+from PIL import Image, ImageChops, ImageFilter, ImageGrab, ImageOps, ImageStat
 import pytesseract
 
 from engine import BookIndex, EngineResult, LocalLLMClient, QAEngine, parse_question_and_options
@@ -167,7 +167,21 @@ def resolve_capture_bbox(
     return (ix1, iy1, ix2, iy2)
 
 
+def _strip_red_radio_pixels(img):
+    rgb = img.convert("RGB")
+    r, g, b = rgb.split()
+    max_gb = ImageChops.lighter(g, b)
+    diff = ImageChops.subtract(r, max_gb)
+    mask_r = r.point(lambda v: 255 if v > 110 else 0)
+    mask_d = diff.point(lambda v: 255 if v > 45 else 0)
+    red_mask = ImageChops.darker(mask_r, mask_d)
+    white_fill = Image.new("RGB", rgb.size, (245, 245, 245))
+    rgb.paste(white_fill, mask=red_mask)
+    return rgb
+
+
 def prepare_ocr_image(img, scale: float = 2.0):
+    img = _strip_red_radio_pixels(img)
     if scale > 1.0 and max(img.width, img.height) < 2400:
         target_w = min(2400, int(round(img.width * scale)))
         target_h = min(2400, int(round(img.height * scale)))

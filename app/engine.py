@@ -342,6 +342,11 @@ def _fix_ocr_cpp_code_digits(q_screen: str, q_base: str) -> str:
     s = re.sub(r"\(\s*5\s*,", "( S,", s)
     s = re.sub(r"\(\s*5\s*\)", "( S )", s)
     s = re.sub(r",\s*5\s*\)", ", S )", s)
+    if re.search(r"(?<![A-Za-z0-9_])S\s*:", q_base):
+        s = re.sub(r"(?<![A-Za-z0-9_])5\s*:", "S:", s)
+    if re.search(r"(?<![A-Za-z0-9_])S(?![A-Za-z0-9_])", q_base):
+        s = re.sub(r"(?<=\s)5\s*;", "S;", s)
+        s = re.sub(r"(?<![A-Za-z0-9_])5\s*=(?!=)", "S =", s)
 
     def _dot_to_comma(m: re.Match) -> str:
         a, b = m.group(1), m.group(2)
@@ -573,6 +578,9 @@ def match_answer_to_options(
         or bool(re.fullmatch(r"[+\-]?\d+(?:[.,/]\d+)?", ans_strict))
     )
 
+    is_numeric_seq = bool(re.fullmatch(r"[\d.\-\s]+", ans_strict)) and bool(re.search(r"\d", ans_strict))
+    ans_compact = re.sub(r"\s+", "", ans_strict) if is_numeric_seq else ""
+
     best_idx = None
     best_score = 0.0
     second_score = 0.0
@@ -583,6 +591,12 @@ def match_answer_to_options(
 
         if opt_strict == ans_strict or opt_norm == ans_norm:
             score = 100.0
+        elif (
+            is_numeric_seq
+            and re.fullmatch(r"[\d.\-\s]+", opt_strict)
+            and re.sub(r"\s+", "", opt_strict) == ans_compact
+        ):
+            score = 99.0
         elif is_short_or_numeric:
             score = 0.0
         else:
@@ -595,22 +609,11 @@ def match_answer_to_options(
         elif score > second_score:
             second_score = score
 
-    threshold = 100.0 if is_short_or_numeric else min_option_score
+    threshold = 99.0 if is_short_or_numeric else min_option_score
     if best_idx is not None and best_score >= threshold:
         if second_score >= threshold and (best_score - second_score) < 3.0:
             return None, best_score
         return best_idx, best_score
-
-    # Fallback for numeric sequences where OCR glued/removed spaces (e.g. "8 23 9" <-> "8239")
-    if re.fullmatch(r"[\d.\-\s]+", ans_strict) and re.search(r"\d", ans_strict):
-        ans_compact = re.sub(r"\s+", "", ans_strict)
-        compact_matches = []
-        for idx, opt in enumerate(visible_options, start=1):
-            opt_strict = normalize_strict(opt)
-            if re.fullmatch(r"[\d.\-\s]+", opt_strict) and re.sub(r"\s+", "", opt_strict) == ans_compact:
-                compact_matches.append(idx)
-        if len(compact_matches) == 1:
-            return compact_matches[0], 100.0
 
     # Special OCR fallback for '~' misread as standalone '-' (only if no real '-' option conflicts)
     if ans_strict == "~":
@@ -622,6 +625,35 @@ def match_answer_to_options(
             return dash_indices[0], 100.0
 
     return None, best_score
+
+
+def _find_option_by_elimination(
+    answer_text: str,
+    base_opts: List[str],
+    visible_options: List[str],
+    min_option_score: float = 82.0,
+    short_max_len: int = 8,
+) -> Optional[int]:
+    """If 5 base options & 5 visible options and 4 wrong options uniquely occupy 4 slots, return the 5th slot."""
+    if len(base_opts) != 5 or len(visible_options) != 5:
+        return None
+    ans_strict = normalize_strict(answer_text)
+    ans_norm = normalize_text(answer_text, strip_prefix=True)
+    wrong_base = [
+        bo for bo in base_opts
+        if normalize_strict(bo) != ans_strict and normalize_text(bo, strip_prefix=True) != ans_norm
+    ]
+    if len(wrong_base) != 4:
+        return None
+    occupied = set()
+    for wbo in wrong_base:
+        idx_w, _ = match_answer_to_options(wbo, visible_options, min_option_score, short_max_len)
+        if idx_w is None:
+            return None
+        occupied.add(idx_w)
+    if len(occupied) == 4:
+        return ({1, 2, 3, 4, 5} - occupied).pop()
+    return None
 
 
 class BookIndex:
@@ -956,8 +988,18 @@ class QAEngine:
             if conflict and not _is_long_code_ocr_noise_allowed(q_part, base_q, q_hit, best_opt_hits, reason):
                 continue
 
-            passed_fulltext.append((q_hit, item))
+            passed_fulltext.append((q_hit, item, best_opt_hits))
             opt_idx, _ = match_answer_to_options(ans, tail_opts, min_opt, short_len)
+            opt_display = tail_opts[opt_idx - 1] if opt_idx is not None else ""
+            if opt_idx is None:
+                elim_idx = _find_option_by_elimination(ans, base_opts, tail_opts, min_opt, short_len)
+                if elim_idx is not None:
+                    opt_idx = elim_idx
+                    opt_display = str(ans).strip()
+                    logger.info(
+                        "Fulltext option found by elimination (slot=%d, opts=%d/%d): %s",
+                        opt_idx, best_opt_hits, len(base_opts), opt_display,
+                    )
             if opt_idx is None:
                 if q_hit >= 85.0:
                     had_strong_missing = True
@@ -965,7 +1007,7 @@ class QAEngine:
 
             overlap_bonus = (best_opt_hits / max(1, len(base_opts))) * 20.0
             total_score = q_hit + overlap_bonus
-            valid_matches.append((total_score, q_hit, opt_idx, tail_opts[opt_idx - 1], best_opt_hits, len(base_opts)))
+            valid_matches.append((total_score, q_hit, opt_idx, opt_display, best_opt_hits, len(base_opts)))
 
         if valid_matches:
             valid_matches.sort(key=lambda x: x[0], reverse=True)
@@ -982,8 +1024,20 @@ class QAEngine:
             )
 
         if had_strong_missing:
+            strong_ft = [(sc, it, mc) for sc, it, mc in passed_fulltext if sc >= 85.0 and mc >= 3]
+            if len(strong_ft) == 1:
+                top_hit, top_item, top_mc = strong_ft[0]
+                ans_text = str(top_item.get("answer", "")).strip()
+                if ans_text:
+                    return EngineResult(
+                        status="ok",
+                        source="b",
+                        option_index=None,
+                        option_text=ans_text,
+                        debug_info=f"single fulltext survivor without slot (score={top_hit:.1f}, opts={top_mc})",
+                    )
             if len(passed_fulltext) == 1:
-                top_hit, top_item = passed_fulltext[0]
+                top_hit, top_item, _ = passed_fulltext[0]
                 has_close_header = any(
                     other is not top_item and sc >= top_hit - 10.0
                     for sc, other in prelim
@@ -1061,16 +1115,26 @@ class QAEngine:
                     logger.info("Candidate rejected (%s): %s", reason, base_q)
                     continue
 
-            passed_guard.append((q_score, item))
+            passed_guard.append((q_score, item, matched_count))
             ans = item.get("answer", "")
             opt_idx, opt_score = match_answer_to_options(ans, visible_options, min_opt, short_len)
+            opt_display = visible_options[opt_idx - 1] if opt_idx is not None else ""
+            if opt_idx is None:
+                elim_idx = _find_option_by_elimination(ans, base_opts, visible_options, min_opt, short_len)
+                if elim_idx is not None:
+                    opt_idx = elim_idx
+                    opt_display = str(ans).strip()
+                    logger.info(
+                        "Option found by elimination (slot=%d, score=%.1f, opts=%d/%d): %s",
+                        opt_idx, q_score, matched_count, len(base_opts), opt_display,
+                    )
             if opt_idx is None:
                 if q_score >= 85.0:
                     had_missing_option = True
                 continue
 
             total_score = q_score + overlap_bonus
-            valid_matches.append((total_score, q_score, opt_idx, visible_options[opt_idx - 1]))
+            valid_matches.append((total_score, q_score, opt_idx, opt_display))
 
         if valid_matches:
             valid_matches.sort(key=lambda x: x[0], reverse=True)
@@ -1087,8 +1151,20 @@ class QAEngine:
             )
 
         if had_missing_option:
+            strong_survivors = [(sc, it, mc) for sc, it, mc in passed_guard if sc >= 85.0 and mc >= 3]
+            if len(strong_survivors) == 1:
+                top_score, top_item, top_mc = strong_survivors[0]
+                ans_text = str(top_item.get("answer", "")).strip()
+                if ans_text:
+                    return EngineResult(
+                        status="ok",
+                        source="b",
+                        option_index=None,
+                        option_text=ans_text,
+                        debug_info=f"single survivor without slot (score={top_score:.1f}, opts={top_mc})",
+                    )
             if len(passed_guard) == 1:
-                top_score, top_item = passed_guard[0]
+                top_score, top_item, _ = passed_guard[0]
                 has_close_header = any(
                     other is not top_item and sc >= top_score - 10.0
                     for sc, other in scored_items
