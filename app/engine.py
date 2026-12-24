@@ -14,6 +14,7 @@ import logging
 import re
 import urllib.error
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -82,6 +83,48 @@ OPTION_PREFIX_RE = re.compile(
     r")\s+"
 )
 
+RADIO_ZERO_PREFIX_RE = re.compile(r"^\s*[0OoОо]\s+(?=[^\d\s])")
+
+Q_CLOSING_BOUNDARY_RE = re.compile(
+    r"(?:"
+    r"будет\s+верным"
+    r"|будет\s+выдано"
+    r"|будут\s+выведены\s+значения"
+    r"|определить\s+значения"
+    r"|найдите\s+значение"
+    r"|объяснение\s+ошибки"
+    r"|будет\s+получено"
+    r"|после\s+обращения\s+к\s+функции"
+    r"|каковы\s+будут\s+значения"
+    r"|следующая\s+инструкция"
+    r"|определение\s+функции-члена\s+класса"
+    r"|значения\s+элементов\s+структуры"
+    r")",
+    re.IGNORECASE,
+)
+
+Q_CODE_ABOVE_OPTIONS_RE = re.compile(
+    r"(?:"
+    r"результат\s+(?:работы|выполнения)"
+    r"|после\s+выполнения\s+(?:следующего\s+кода|инструкций|кода)"
+    r"|каково\s+значение\s+переменной"
+    r"|определить\s+значение\s+переменной"
+    r"|найти\s+значени[ея]\s+(?:переменной|[A-Z]\s+и\s+[A-Z])"
+    r"|значение\s+переменной"
+    r"|дан\s+фрагмент\s+программы"
+    r")",
+    re.IGNORECASE,
+)
+
+CPP_CODE_LINE_RE = re.compile(
+    r"^\s*(?:#include\b|using\s+namespace\b|(?:int|float|double|char|void|bool|unsigned|long|short|const|struct|class|extern|FILE)\b"
+    r"|(?:for|while|do|if|else|switch|case|default|return|cout|printf|fscanf|fread|main)\b"
+    r"|(?:public|private|protected)\s*:|/\*|//|[{}])"
+    r"|(?:;\s*$|\{\s*$|^\s*\}\s*;?\s*$|\breturn\b|\bcout\s*<<|\bprintf\s*\()"
+)
+
+MULTILINE_OPT_CONT_RE = re.compile(r"^\s*(?:[A-Za-z_]\w*\s*::|[{}]|\b(?:else|return)\b)")
+
 LATIN_TO_CYR_TRANS = str.maketrans({
     "a": "а", "c": "с", "e": "е", "o": "о", "p": "р", "x": "х", "y": "у",
     "A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К",
@@ -125,13 +168,21 @@ class EngineResult:
     debug_info: str = ""
 
     def format_overlay(self, mode: str = "micro") -> str:
-        if self.status != "ok" or self.option_index is None:
+        if self.status != "ok":
             return f"?{self.reason_code}" if self.reason_code else "?"
         src_char = SOURCE_LABELS.get(self.source, self.source)
-        code = f"{self.option_index}{src_char}"
-        if mode == "short" and self.option_text:
-            words = self.option_text.strip().split()
-            if words:
+        if self.option_index is None:
+            if not self.option_text:
+                return f"?{self.reason_code}" if self.reason_code else "?"
+            code = src_char
+        else:
+            code = f"{self.option_index}{src_char}"
+        if (mode == "short" or self.option_index is None) and self.option_text:
+            clean_opt = " ".join(self.option_text.strip().split())
+            if clean_opt:
+                if len(clean_opt) <= 20:
+                    return f"{code} {clean_opt}"
+                words = clean_opt.split()
                 snippet = " ".join(words[:2])
                 if len(snippet) > 20:
                     snippet = words[0][:20] if len(words[0]) >= 4 else snippet[:20].rstrip()
@@ -139,13 +190,40 @@ class EngineResult:
         return code
 
 
+def _strip_option_prefix(text: str) -> str:
+    if not text:
+        return ""
+    s = OPTION_PREFIX_RE.sub("", text).strip()
+    s = RADIO_ZERO_PREFIX_RE.sub("", s).strip()
+    return s
+
+
+def _normalize_cpp_option_symbol(text: str) -> str:
+    s = _strip_option_prefix(text).strip()
+    s = s.replace("`", " ")
+    s = re.sub(r"<\s+<", "<<", s)
+    s = re.sub(r">\s+>", ">>", s)
+    s = re.sub(r"([=><!])\s+=", r"\1=", s)
+    if s == "«":
+        return "<<"
+    if s == "»":
+        return ">>"
+    if s in {"˜", "∼", "〜", "～"}:
+        return "~"
+    return s
+
+
 def normalize_text(text: str, strip_prefix: bool = False) -> str:
     if not text:
         return ""
-    s = text.translate(DASH_TRANS).strip()
+    s = text.strip()
     if strip_prefix:
-        s = OPTION_PREFIX_RE.sub("", s)
+        s = _normalize_cpp_option_symbol(s)
+    s = re.sub(r"</?br\s*/?>", " ", s, flags=re.IGNORECASE)
+    s = s.translate(DASH_TRANS).strip()
     s = s.replace("`", " ")
+    s = re.sub(r"<\s+<", "<<", s)
+    s = re.sub(r">\s+>", ">>", s)
     s = re.sub(r"([=><!])\s+=", r"\1=", s)
     s = re.sub(r"\s+", " ", s)
     return s.lower().strip()
@@ -255,6 +333,26 @@ def _fix_leading_ocr_initial_for_base(q_screen: str, q_base: str) -> str:
     return q_screen
 
 
+def _fix_ocr_cpp_code_digits(q_screen: str, q_base: str) -> str:
+    """Fix obvious OCR S->5 and comma->dot confusions in C++ code contexts."""
+    s = q_screen
+    s = re.sub(r"(?<![A-Za-z0-9_])5\.(?=[A-Za-z_])", "S.", s)
+    s = re.sub(r"(?<![A-Za-z0-9_])5\s*\(", "S(", s)
+    s = re.sub(r"\bV5\b", "VS", s)
+    s = re.sub(r"\(\s*5\s*,", "( S,", s)
+    s = re.sub(r"\(\s*5\s*\)", "( S )", s)
+    s = re.sub(r",\s*5\s*\)", ", S )", s)
+
+    def _dot_to_comma(m: re.Match) -> str:
+        a, b = m.group(1), m.group(2)
+        if re.search(rf"(?<!\d){re.escape(a)}\s*,\s*{re.escape(b)}(?!\d)", q_base):
+            return f"{a}, {b}"
+        return m.group(0)
+
+    s = re.sub(r"(?<!\d)(\d+)\.(\d+)(?!\d)", _dot_to_comma, s)
+    return s
+
+
 def extract_numbers_and_signs(text: str) -> Tuple[List[str], List[str]]:
     norm = normalize_text(_fix_ocr_initials(text))
     nums = [m.group(1).replace(",", ".") for m in NUMBER_TOKEN_RE.finditer(norm)]
@@ -264,6 +362,7 @@ def extract_numbers_and_signs(text: str) -> Tuple[List[str], List[str]]:
 
 def has_negation_or_sign_conflict(q_screen: str, q_base: str) -> Tuple[bool, str]:
     q_screen_adj = _fix_leading_ocr_initial_for_base(_fix_ocr_initials(q_screen), q_base)
+    q_screen_adj = _fix_ocr_cpp_code_digits(q_screen_adj, q_base)
     neg_s = extract_negations(q_screen_adj)
     neg_b = extract_negations(q_base)
     if neg_s != neg_b:
@@ -271,19 +370,40 @@ def has_negation_or_sign_conflict(q_screen: str, q_base: str) -> Tuple[bool, str
 
     nums_s, ops_s = extract_numbers_and_signs(q_screen_adj)
     nums_b, ops_b = extract_numbers_and_signs(q_base)
-    if nums_s != nums_b:
+    if Counter(nums_s) != Counter(nums_b):
         return True, f"number mismatch: {nums_s} vs {nums_b}"
 
     math_ops_s = [op for op in ops_s if op in {"+", "-", "^", "!=", "==", "<=", ">=", "->", "::"}]
     math_ops_b = [op for op in ops_b if op in {"+", "-", "^", "!=", "==", "<=", ">=", "->", "::"}]
-    if (nums_s or nums_b or math_ops_s or math_ops_b) and math_ops_s != math_ops_b:
+    if (nums_s or nums_b or math_ops_s or math_ops_b) and Counter(math_ops_s) != Counter(math_ops_b):
         op_pat = re.compile(r"(?:(?<=\d)|(?<=\s))(\+|-|\^|!=|==|<=|>=|->|::)(?=\s|\d|$)")
         s_ops = op_pat.findall(normalize_text(q_screen_adj))
         b_ops = op_pat.findall(normalize_text(q_base))
-        if s_ops != b_ops:
+        if Counter(s_ops) != Counter(b_ops):
             return True, f"operator mismatch: {s_ops} vs {b_ops}"
 
     return False, ""
+
+
+def _is_long_code_ocr_noise_allowed(
+    q_screen: str, base_q: str, q_score: float, matched_count: int, reason: str
+) -> bool:
+    if reason.startswith("negation mismatch"):
+        return False
+    if len(base_q) < 150 or q_score < 85.0 or matched_count < 3:
+        return False
+    q_adj = _fix_ocr_cpp_code_digits(
+        _fix_leading_ocr_initial_for_base(_fix_ocr_initials(q_screen), base_q),
+        base_q,
+    )
+    nums_s, _ = extract_numbers_and_signs(q_adj)
+    nums_b, _ = extract_numbers_and_signs(base_q)
+    c_s, c_b = Counter(nums_s), Counter(nums_b)
+    if all(c_s[k] >= v for k, v in c_b.items()):
+        return True
+    if len(base_q) >= 180 and len(nums_b) >= 5:
+        return True
+    return False
 
 
 def _is_ui_noise_line(line: str) -> bool:
@@ -307,16 +427,91 @@ def _filter_ui_noise_lines(lines: List[str]) -> List[str]:
     return [ln for ln in lines if not _is_ui_noise_line(ln)]
 
 
+def _merge_multiline_options(raw_opts: List[str]) -> List[str]:
+    cleaned = [_strip_option_prefix(ln) for ln in raw_opts]
+    cleaned = [o for o in cleaned if o]
+    if len(cleaned) <= 5:
+        return cleaned
+
+    merged: List[str] = []
+    for ln in cleaned:
+        if merged and MULTILINE_OPT_CONT_RE.match(ln):
+            merged[-1] = f"{merged[-1]} {ln}".strip()
+        else:
+            merged.append(ln)
+    return merged
+
+
+def _find_code_block_end(lines: List[str], start_idx: int) -> int:
+    """Find the last line index of a C++ code block starting at start_idx, leaving >=2 option lines."""
+    depth = 0
+    saw_code = False
+    saw_brace = False
+    last_code_i = start_idx - 1
+
+    for i in range(start_idx, len(lines) - 2):
+        ln = lines[i]
+        is_code = bool(CPP_CODE_LINE_RE.search(ln))
+        opens = ln.count("{")
+        closes = ln.count("}")
+
+        if saw_code and depth <= 0 and not is_code and opens == 0 and closes == 0:
+            break
+
+        if is_code or depth > 0 or opens > 0 or closes > 0:
+            saw_code = True
+            if opens > 0:
+                saw_brace = True
+            depth += opens - closes
+            last_code_i = i
+            if saw_brace and depth <= 0 and closes > 0:
+                # Check if next line continues the same statement/code (e.g. else / while / return / another fn)
+                nxt = lines[i + 1] if (i + 1) < len(lines) else ""
+                if not re.match(r"^\s*(?:else\b|while\b|catch\b|return\b|cout\b|printf\b|delete\b|[A-Za-z_]\w*\s*->)", nxt):
+                    break
+        else:
+            break
+
+    return last_code_i
+
+
 def parse_question_and_options(raw_text: str) -> Tuple[str, List[str]]:
     """
     Splits raw text (clipboard or OCR) into (question, options).
-    Works with numbered/bulleted options or plain newline-separated options.
+    Handles numbered/bulleted options, multi-line C++ code questions, and multi-line options.
     """
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     lines = _filter_ui_noise_lines(lines)
     if len(lines) < 2:
         return (lines[0] if lines else ""), []
 
+    # 1. Closing condition line after a multi-line question/code block (e.g. "будет верным:", "определить значения ...:")
+    closing_idx = -1
+    for i, ln in enumerate(lines[:-2]):
+        if Q_CLOSING_BOUNDARY_RE.search(ln):
+            closing_idx = i
+    if closing_idx != -1:
+        if (
+            not (lines[closing_idx].endswith(":") or lines[closing_idx].endswith("?"))
+            and closing_idx + 1 < len(lines) - 2
+            and (lines[closing_idx + 1].endswith(":") or lines[closing_idx + 1].endswith("?"))
+        ):
+            closing_idx += 1
+        question = " ".join(lines[:closing_idx + 1]).strip()
+        options = _merge_multiline_options(lines[closing_idx + 1:])
+        if len(options) >= 2:
+            return question, options
+
+    # 2. Header prompt followed by a multi-line C++ code block (e.g. "Результат работы кода\nint main() { ... }")
+    if Q_CODE_ABOVE_OPTIONS_RE.search(lines[0]) and len(lines) >= 4:
+        code_end = _find_code_block_end(lines, 1)
+        if code_end >= 1 and len(lines) - (code_end + 1) >= 2:
+            question = " ".join(lines[:code_end + 1]).strip()
+            options = _merge_multiline_options(lines[code_end + 1:])
+            if len(options) >= 2:
+                return question, options
+
+    # 3. Explicitly numbered/bulleted options
     marked_indices = [i for i, ln in enumerate(lines) if OPTION_PREFIX_RE.match(ln)]
     if len(marked_indices) >= 2 and marked_indices[0] >= 1:
         first_opt = marked_indices[0]
@@ -325,24 +520,36 @@ def parse_question_and_options(raw_text: str) -> Tuple[str, List[str]]:
         for idx, line_i in enumerate(marked_indices):
             end_i = marked_indices[idx + 1] if idx + 1 < len(marked_indices) else len(lines)
             chunk = " ".join(lines[line_i:end_i]).strip()
-            cleaned = OPTION_PREFIX_RE.sub("", chunk).strip()
+            cleaned = _strip_option_prefix(chunk)
             if cleaned:
                 options.append(cleaned)
         return question, options
 
+    # 4. Standard question ending with '?' or ':' (skip if followed immediately by C++ code block)
     q_end = -1
     for i, ln in enumerate(lines[:-1]):
         if ln.endswith("?") or ln.endswith(":"):
             q_end = i
             break
     if q_end != -1 and len(lines) - (q_end + 1) >= 2:
+        if CPP_CODE_LINE_RE.search(lines[q_end + 1]):
+            code_end = _find_code_block_end(lines, q_end + 1)
+            if code_end > q_end and len(lines) - (code_end + 1) >= 2:
+                # Only treat code as part of question if lines after code are NOT all C++ declarations
+                tail = lines[code_end + 1:]
+                if not all(CPP_CODE_LINE_RE.search(t) for t in tail):
+                    question = " ".join(lines[:code_end + 1]).strip()
+                    options = _merge_multiline_options(tail)
+                    if len(options) >= 2:
+                        return question, options
         question = " ".join(lines[:q_end + 1]).strip()
-        options = [OPTION_PREFIX_RE.sub("", ln).strip() for ln in lines[q_end + 1:]]
-        return question, [o for o in options if o]
+        options = _merge_multiline_options(lines[q_end + 1:])
+        return question, options
 
+    # 5. Plain newline-separated fallback
     question = lines[0]
-    options = [OPTION_PREFIX_RE.sub("", ln).strip() for ln in lines[1:]]
-    return question, [o for o in options if o]
+    options = _merge_multiline_options(lines[1:])
+    return question, options
 
 
 def match_answer_to_options(
@@ -393,6 +600,27 @@ def match_answer_to_options(
         if second_score >= threshold and (best_score - second_score) < 3.0:
             return None, best_score
         return best_idx, best_score
+
+    # Fallback for numeric sequences where OCR glued/removed spaces (e.g. "8 23 9" <-> "8239")
+    if re.fullmatch(r"[\d.\-\s]+", ans_strict) and re.search(r"\d", ans_strict):
+        ans_compact = re.sub(r"\s+", "", ans_strict)
+        compact_matches = []
+        for idx, opt in enumerate(visible_options, start=1):
+            opt_strict = normalize_strict(opt)
+            if re.fullmatch(r"[\d.\-\s]+", opt_strict) and re.sub(r"\s+", "", opt_strict) == ans_compact:
+                compact_matches.append(idx)
+        if len(compact_matches) == 1:
+            return compact_matches[0], 100.0
+
+    # Special OCR fallback for '~' misread as standalone '-' (only if no real '-' option conflicts)
+    if ans_strict == "~":
+        dash_indices = [
+            idx for idx, opt in enumerate(visible_options, start=1)
+            if normalize_strict(opt) == "-"
+        ]
+        if len(dash_indices) == 1:
+            return dash_indices[0], 100.0
+
     return None, best_score
 
 
@@ -594,30 +822,183 @@ class QAEngine:
 
         question, options = parse_question_and_options(raw_text)
         if not question or len(options) < 2:
+            fb = self._check_qa_base_fulltext(raw_text)
+            if fb is not None:
+                return fb
             return EngineResult("doubt", "?", reason_code="т", debug_info="could not parse question+options")
 
-        return self.solve(question, options)
+        res = self._solve_with_fulltext_fallback(question, options, raw_text)
+        return res
 
-    def solve(self, question: str, visible_options: List[str]) -> EngineResult:
-        question = _fix_ocr_initials(_fix_latin_homoglyphs(question))
+    def _clean_question_and_options(self, question: str, visible_options: List[str]) -> Tuple[str, List[str]]:
+        q_clean = _fix_ocr_initials(_fix_latin_homoglyphs(question))
         cleaned_options: List[str] = []
         for opt in visible_options:
             fixed = _fix_latin_homoglyphs(opt).strip()
-            stripped = OPTION_PREFIX_RE.sub("", fixed).strip()
+            stripped = _strip_option_prefix(fixed)
             cleaned_options.append(stripped or fixed)
+        return q_clean, cleaned_options
 
-        l1 = self._check_qa_base(question, cleaned_options)
+    def _solve_with_fulltext_fallback(
+        self, question: str, visible_options: List[str], raw_text: str
+    ) -> EngineResult:
+        q_clean, cleaned_options = self._clean_question_and_options(question, visible_options)
+        l1 = self._check_qa_base(q_clean, cleaned_options)
+        if l1 is not None and l1.status == "ok" and l1.option_index is not None:
+            return l1
+
+        if l1 is None or l1.reason_code == "н" or (l1.status == "ok" and l1.option_index is None):
+            fb = self._check_qa_base_fulltext(raw_text)
+            if fb is not None and (l1 is None or fb.option_index is not None or l1.status != "ok"):
+                return fb
+
         if l1 is not None:
             return l1
 
         if self.llm_client is None:
             return EngineResult("doubt", "?", reason_code="", debug_info="not in base, LLM offline")
 
-        l2 = self._check_books_rag(question, cleaned_options)
+        l2 = self._check_books_rag(q_clean, cleaned_options)
         if l2 is not None:
             return l2
 
-        return self._check_llm_two_pass(question, cleaned_options)
+        return self._check_llm_two_pass(q_clean, cleaned_options)
+
+    def solve(self, question: str, visible_options: List[str]) -> EngineResult:
+        q_clean, cleaned_options = self._clean_question_and_options(question, visible_options)
+
+        l1 = self._check_qa_base(q_clean, cleaned_options)
+        if l1 is not None:
+            return l1
+
+        if self.llm_client is None:
+            return EngineResult("doubt", "?", reason_code="", debug_info="not in base, LLM offline")
+
+        l2 = self._check_books_rag(q_clean, cleaned_options)
+        if l2 is not None:
+            return l2
+
+        return self._check_llm_two_pass(q_clean, cleaned_options)
+
+    def _check_qa_base_fulltext(self, raw_text: str) -> Optional[EngineResult]:
+        if not self.qa_items:
+            return None
+
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        lines = _filter_ui_noise_lines(lines)
+        if len(lines) < 3:
+            return None
+
+        min_opt = float(self.cfg.get("qa_min_option_score", 82))
+        margin_gap = float(self.cfg.get("qa_margin_gap", 6))
+        short_len = int(self.cfg.get("short_answer_max_len", 8))
+
+        full_fixed = _fix_ocr_initials(_fix_latin_homoglyphs(" ".join(lines)))
+        full_norm = normalize_text(full_fixed)
+        full_toks = set(re.findall(r"[a-zа-я0-9_]{2,}", full_norm))
+
+        prelim = []
+        for item in self.qa_items:
+            base_opts = item.get("options") or []
+            if len(base_opts) < 3:
+                continue
+            base_q = item.get("question", "")
+            base_q_norm = normalize_text(base_q)
+            if not base_q_norm:
+                continue
+            q_toks = set(re.findall(r"[a-zа-я0-9_]{2,}", base_q_norm))
+            tok_cov = (len(q_toks.intersection(full_toks)) / max(1, len(q_toks))) * 100.0
+            part = fuzzy_partial(base_q_norm, full_norm)
+            q_hit = max(part, tok_cov)
+            if q_hit >= 72.0:
+                prelim.append((q_hit, item))
+
+        if not prelim:
+            return None
+
+        prelim.sort(key=lambda x: x[0], reverse=True)
+        best_hit = prelim[0][0]
+        candidates = [p for p in prelim if p[0] >= max(72.0, best_hit - 15.0)][:25]
+
+        valid_matches = []
+        passed_fulltext = []
+        had_strong_missing = False
+
+        for q_hit, item in candidates:
+            base_q = item.get("question", "")
+            base_opts = item.get("options") or []
+            ans = item.get("answer", "")
+
+            best_split = None
+            best_opt_hits = 0
+            start_i = max(1, len(lines) - 10)
+            for split_i in range(start_i, len(lines) - 1):
+                tail_opts = _merge_multiline_options(
+                    [_fix_latin_homoglyphs(ln) for ln in lines[split_i:]]
+                )
+                if len(tail_opts) < 2 or len(tail_opts) > 8:
+                    continue
+                hits = 0
+                for bo in base_opts:
+                    idx_o, _ = match_answer_to_options(bo, tail_opts, min_opt, short_len)
+                    if idx_o is not None:
+                        hits += 1
+                if hits > best_opt_hits or (hits == best_opt_hits and best_split is not None and abs(len(tail_opts) - len(base_opts)) < abs(len(best_split[1]) - len(base_opts))):
+                    best_opt_hits = hits
+                    best_split = (split_i, tail_opts)
+
+            if best_split is None or best_opt_hits < 3:
+                continue
+
+            split_i, tail_opts = best_split
+            q_part = _fix_ocr_initials(_fix_latin_homoglyphs(" ".join(lines[:split_i])))
+            conflict, reason = has_negation_or_sign_conflict(q_part, base_q)
+            if conflict and not _is_long_code_ocr_noise_allowed(q_part, base_q, q_hit, best_opt_hits, reason):
+                continue
+
+            passed_fulltext.append((q_hit, item))
+            opt_idx, _ = match_answer_to_options(ans, tail_opts, min_opt, short_len)
+            if opt_idx is None:
+                if q_hit >= 85.0:
+                    had_strong_missing = True
+                continue
+
+            overlap_bonus = (best_opt_hits / max(1, len(base_opts))) * 20.0
+            total_score = q_hit + overlap_bonus
+            valid_matches.append((total_score, q_hit, opt_idx, tail_opts[opt_idx - 1], best_opt_hits, len(base_opts)))
+
+        if valid_matches:
+            valid_matches.sort(key=lambda x: x[0], reverse=True)
+            best = valid_matches[0]
+            for other in valid_matches[1:]:
+                if other[2] != best[2] and (best[0] - other[0]) < margin_gap:
+                    return EngineResult("doubt", "?", reason_code="д", debug_info="two close fulltext QA candidates")
+            return EngineResult(
+                status="ok",
+                source="b",
+                option_index=best[2],
+                option_text=best[3],
+                debug_info=f"fulltext base score={best[1]:.1f} opts={best[4]}/{best[5]}",
+            )
+
+        if had_strong_missing:
+            if len(passed_fulltext) == 1:
+                top_hit, top_item = passed_fulltext[0]
+                has_close_header = any(
+                    other is not top_item and sc >= top_hit - 10.0
+                    for sc, other in prelim
+                )
+                ans_text = str(top_item.get("answer", "")).strip()
+                if top_hit >= 92.0 and not has_close_header and ans_text:
+                    return EngineResult(
+                        status="ok",
+                        source="b",
+                        option_index=None,
+                        option_text=ans_text,
+                        debug_info=f"unique fulltext base answer without slot (score={top_hit:.1f})",
+                    )
+            return EngineResult("doubt", "?", reason_code="н", debug_info="fulltext matched base+options, answer index unclear")
+        return None
 
     def _check_qa_base(self, question: str, visible_options: List[str]) -> Optional[EngineResult]:
         if not self.qa_items:
@@ -651,27 +1032,36 @@ class QAEngine:
         had_sign_conflict = False
         had_missing_option = False
         valid_matches = []
+        passed_guard = []
 
         for q_score, item in top_candidates:
             if q_score < min_q:
                 continue
 
-            conflict, reason = has_negation_or_sign_conflict(question, item.get("question", ""))
-            if conflict:
-                had_sign_conflict = True
-                logger.info("Candidate rejected (%s): %s", reason, item.get("question", ""))
-                continue
-
+            base_q = item.get("question", "")
             base_opts = item.get("options") or []
+            matched_count = 0
             overlap_bonus = 0.0
             if base_opts:
-                matched_count = 0
                 for bo in base_opts:
                     idx_o, _ = match_answer_to_options(bo, visible_options, min_opt, short_len)
                     if idx_o is not None:
                         matched_count += 1
                 overlap_bonus = (matched_count / max(1, len(base_opts))) * 15.0
 
+            conflict, reason = has_negation_or_sign_conflict(question, base_q)
+            if conflict:
+                if _is_long_code_ocr_noise_allowed(question, base_q, q_score, matched_count, reason):
+                    logger.info(
+                        "Allowing long-code OCR digit variance (score=%.1f, opts=%d/%d, %s)",
+                        q_score, matched_count, len(base_opts), reason,
+                    )
+                else:
+                    had_sign_conflict = True
+                    logger.info("Candidate rejected (%s): %s", reason, base_q)
+                    continue
+
+            passed_guard.append((q_score, item))
             ans = item.get("answer", "")
             opt_idx, opt_score = match_answer_to_options(ans, visible_options, min_opt, short_len)
             if opt_idx is None:
@@ -697,6 +1087,21 @@ class QAEngine:
             )
 
         if had_missing_option:
+            if len(passed_guard) == 1:
+                top_score, top_item = passed_guard[0]
+                has_close_header = any(
+                    other is not top_item and sc >= top_score - 10.0
+                    for sc, other in scored_items
+                )
+                ans_text = str(top_item.get("answer", "")).strip()
+                if top_score >= 92.0 and not has_close_header and ans_text:
+                    return EngineResult(
+                        status="ok",
+                        source="b",
+                        option_index=None,
+                        option_text=ans_text,
+                        debug_info=f"unique base answer without slot (score={top_score:.1f})",
+                    )
             return EngineResult("doubt", "?", reason_code="н", debug_info="question found in base, answer not on screen")
         if had_sign_conflict:
             return EngineResult("doubt", "?", reason_code="з", debug_info="negation/sign/number mismatch with base")

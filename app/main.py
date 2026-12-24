@@ -26,10 +26,10 @@ import tkinter as tk
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from PIL import ImageGrab, ImageOps, ImageStat
+from PIL import Image, ImageFilter, ImageGrab, ImageOps, ImageStat
 import pytesseract
 
-from engine import BookIndex, EngineResult, LocalLLMClient, QAEngine
+from engine import BookIndex, EngineResult, LocalLLMClient, QAEngine, parse_question_and_options
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 APP_DIR = ROOT_DIR / "app"
@@ -168,14 +168,18 @@ def resolve_capture_bbox(
 
 
 def prepare_ocr_image(img, scale: float = 2.0):
-    if scale > 1.0:
-        img = img.resize((int(img.width * scale), int(img.height * scale)))
+    if scale > 1.0 and max(img.width, img.height) < 2400:
+        target_w = min(2400, int(round(img.width * scale)))
+        target_h = min(2400, int(round(img.height * scale)))
+        resampling = getattr(Image, "Resampling", Image).LANCZOS
+        img = img.resize((target_w, target_h), resampling)
     gray = ImageOps.grayscale(img)
     mean_lum = ImageStat.Stat(gray).mean[0]
     if mean_lum < 118.0:
         logger.info("Dark capture detected (mean=%.1f); inverted for OCR.", mean_lum)
         gray = ImageOps.invert(gray)
-    gray = ImageOps.autocontrast(gray)
+    gray = ImageOps.autocontrast(gray, cutoff=1)
+    gray = gray.filter(ImageFilter.SHARPEN)
     return gray
 
 
@@ -593,6 +597,11 @@ class PortableQAApp:
             else:
                 raw_text = self._ocr_capture(cur_sw, cur_sh, hid_overlay=hid_overlay)
                 logger.info("Analyzing OCR text (%d chars).", len(raw_text))
+
+            pq, popts = parse_question_and_options(raw_text)
+            opts_preview = " | ".join(o[:25] for o in popts[:6])
+            diag = f"Parsed Q={pq[:70]!r} opts({len(popts)})=[{opts_preview}]"
+            logger.info("%s", diag[:220])
 
             res: EngineResult = self.engine.analyze_raw_text(raw_text)
             mode = self.config.get("overlay", {}).get("display_mode", "micro")
